@@ -72,22 +72,31 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "Release $VERSION 已存在，继续上传产物"
+          # 用 tagName 精确比对，避免 gh release view 在重复/草稿状态下选错对象
+          EXISTING="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName --jq '.[].tagName' | grep -Fx "$VERSION" || true)"
+
+          if [ -n "$EXISTING" ]; then
+            echo "Release $VERSION 已存在，跳过创建，直接复用"
           else
-            gh release create "$VERSION" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "$VERSION" \
-              --notes "Alacritty $VERSION" \
-              --draft
+            # 直接走 REST API 指定 tag_name，保证建出来的 Release 一定挂在这个标签上
+            gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$VERSION" \
+              -f name="$VERSION" \
+              -f body="Alacritty $VERSION" \
+              -f target_commitish="$GITHUB_SHA" \
+              -F draft=true > /dev/null
+            echo "已创建草稿 Release $VERSION"
           fi
 
       - name: Upload portable executable
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp ./target/release/alacritty.exe ./Alacritty-${VERSION}-x64-portable.exe
-          ./.github/workflows/upload_asset.sh \
-            ./Alacritty-${VERSION}-x64-portable.exe "$GITHUB_TOKEN"
+          # --clobber：重跑时会覆盖同名附件，不会因 already_exists 失败
+          gh release upload "$VERSION" "./Alacritty-${VERSION}-x64-portable.exe" \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Install WiX
         run: dotnet tool install --global wix --version 4.0.5
@@ -112,9 +121,11 @@ jobs:
           -out "./Alacritty-${VERSION}-x64-installer.msi" "alacritty/windows/wix/alacritty.wxs"
 
       - name: Upload msi installer
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ./.github/workflows/upload_asset.sh \
-            ./Alacritty-${VERSION}-x64-installer.msi "$GITHUB_TOKEN"
+          gh release upload "$VERSION" "./Alacritty-${VERSION}-x64-installer.msi" \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Publish release
         env:
