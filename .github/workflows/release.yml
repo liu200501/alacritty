@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的目标 tag（留空则自动取当前分支最近的 tag）"
+        description: "要发布的 tag（留空 = 用当前分支最新提交，例如 v1.0.0）"
         required: false
         default: ""
 
@@ -28,11 +28,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          # 先按触发来源正常拉代码（分支或 tag），tag 到版本解析那一步再校验/切换
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve version
-        run: echo "VERSION=$(git describe --tags --abbrev=0)" >> "$GITHUB_ENV"
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=""
+
+          if [ -n "${INPUT_TAG:-}" ]; then
+            if git rev-parse --verify --quiet "refs/tags/${INPUT_TAG}" > /dev/null; then
+              git checkout "refs/tags/${INPUT_TAG}"
+              VERSION="$INPUT_TAG"
+            else
+              echo "::error::手动输入的标签 ${INPUT_TAG} 不存在，无法发布。仓库现有标签如下："
+              git tag -l | sed 's/^/  - /' || true
+              echo "::error::请改成已存在的标签，或先创建并推送该标签：git tag ${INPUT_TAG} && git push origin ${INPUT_TAG}"
+              exit 1
+            fi
+          elif [ "$REF_TYPE" = "tag" ]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="master-$(git rev-parse --short=7 HEAD)"
+            echo "::notice::当前不是 tag 触发且未手动指定标签，版本号自动取 ${VERSION}"
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "本次发布版本：$VERSION"
 
       - name: Test
         run: cargo test --release
@@ -40,17 +67,47 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      - name: Ensure draft release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $VERSION 已存在，继续上传产物"
+          else
+            gh release create "$VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$VERSION" \
+              --notes "Alacritty $VERSION" \
+              --draft
+          fi
+
       - name: Upload portable executable
         run: |
           cp ./target/release/alacritty.exe ./Alacritty-${VERSION}-x64-portable.exe
           ./.github/workflows/upload_asset.sh \
-            ./Alacritty-${VERSION}-x64-portable.exe $GITHUB_TOKEN
+            ./Alacritty-${VERSION}-x64-portable.exe "$GITHUB_TOKEN"
 
       - name: Install WiX
         run: dotnet tool install --global wix --version 4.0.5
 
       - name: Create msi installer
         run: |
+          set -euo pipefail
+          # MSI 的版本号只允许纯数字，把 v1.0.0 / master-abc1234 之类转成 1.0.0
+          VER_NUM="$(echo "$VERSION" | sed -E 's/^[vV]//' | grep -oE '^[0-9]+(\.[0-9]+)*' || true)"
+          # 补齐成 主.次.修订 三段，MSI 只认这种格式
+          if [ -n "$VER_NUM" ]; then
+            VER_NUM="$(echo "$VER_NUM" | awk -F. '{printf "%s.%s.%s", $1, ($2==""?0:$2), ($3==""?0:$3)}')"
+          fi
+          if [ -n "$VER_NUM" ]; then
+            sed -i -E "s/Version=\"[^\"]*\"/Version=\"${VER_NUM}\"/" alacritty/windows/wix/alacritty.wxs
+            echo "安装包版本号：$VER_NUM"
+          else
+            echo "::warning::版本号 $VERSION 无法转成数字，安装包沿用 wxs 里的默认版本"
+          fi
+
           wix extension add WixToolset.UI.wixext/4.0.5 WixToolset.Util.wixext/4.0.5
           wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext \
           -out "./Alacritty-${VERSION}-x64-installer.msi" "alacritty/windows/wix/alacritty.wxs"
@@ -58,9 +115,9 @@ jobs:
       - name: Upload msi installer
         run: |
           ./.github/workflows/upload_asset.sh \
-            ./Alacritty-${VERSION}-x64-installer.msi $GITHUB_TOKEN
+            ./Alacritty-${VERSION}-x64-installer.msi "$GITHUB_TOKEN"
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$VERSION" --draft=false --latest
+        run: gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest

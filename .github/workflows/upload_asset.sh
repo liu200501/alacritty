@@ -6,14 +6,15 @@ if [ $# -lt 2 ]; then
     exit 1
 fi
 
-repo="alacritty/alacritty"
+# 目标仓库取当前运行的仓库，避免把产物传到上游官方仓库
+repo="${GITHUB_REPOSITORY:-liu200501/alacritty}"
 file_path=$1
 bearer=$2
 
 echo "Starting asset upload from $file_path to $repo."
 
-# Get the release for this tag.
-tag="$(git describe --tags --abbrev=0)"
+# 版本号优先用流水线算好的 VERSION，本地手动跑时退回 git describe。
+tag="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null || true)}"
 
 # Make sure the git tag could be determined.
 if [ -z "$tag" ]; then
@@ -24,7 +25,6 @@ fi
 echo "Git tag: $tag"
 
 # Get the upload URL for the current tag.
-#
 # Since this might be a draft release, we can't just use the /releases/tags/:tag
 # endpoint which only shows published releases.
 echo "Checking for existing release..."
@@ -54,7 +54,7 @@ if [ -z "$upload_url" ]; then
             -H "Authorization: Bearer $bearer" \
             -d "{\"tag_name\":\"$tag\",\"draft\":true}" \
             "https://api.github.com/repos/$repo/releases" \
-            2> /dev/null\
+        2> /dev/null\
     )
 
     # Abort if the release could not be created.
